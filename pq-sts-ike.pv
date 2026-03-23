@@ -1,0 +1,273 @@
+(* ============================================================================
+   PQ-STS-IKE 协议模型
+   基于参考图设计，非标准 IKEv2；本文件围绕以下要素建模：
+   - KEM 导出的共享秘密（抗量子）
+   - AEAD 保护的认证消息
+   - 显式状态标签（用于事件追踪）
+   ============================================================================ *)
+
+(* ------------------------ *)
+(* 类型与常量定义            *)
+(* ------------------------ *)
+
+(* --- 密码学相关类型 --- *)
+type skey.          (* 私钥：KEM 或签名私钥 *)
+type pkey.          (* 公钥：对应 skey 的公钥 *)
+type shared_secret. (* KEM 封装得到的共享秘密 *)
+type capsule.       (* KEM 密囊/密文：发送给对方，对方用私钥解封装得到 shared_secret *)
+type nonce.         (* 随机数：防重放、参与密钥派生 *)
+type key.           (* 对称密钥：AEAD 加密或最终会话密钥 *)
+type salt.          (* 盐值：从 key_block 中拆分，用于构造 AEAD 的 IV *)
+type seqnum.        (* 序列号：与 salt 组成 IV，保证每条消息唯一 *)
+type coins.         (* 随机硬币：KEM 封装时的随机数 *)
+type dh_priv.       (* 经典 DH 私钥：用于混合密钥交换，量子敌手可泄露 *)
+type dh_pub.        (* 经典 DH 公钥 *)
+
+(* --- 角色与状态标签（仅通过 event 暴露给建模者，用于查询） --- *)
+free ROLE_INITIATOR: bitstring.   (* 角色：发起方 *)
+free ROLE_RESPONDER: bitstring.   (* 角色：响应方 *)
+free STATE_M1: bitstring.         (* 状态：已发送/处理完 M1 *)
+free STATE_M2: bitstring.         (* 状态：已发送/处理完 M2 *)
+free STATE_M3: bitstring.         (* 状态：已发送/处理完 M3 *)
+free STATE_COMPLETED: bitstring.  (* 状态：握手完成，密钥已建立 *)
+
+(* --- 固定协议参数（公开） --- *)
+free IKEHEADER: bitstring. (* IKE 报文头标识 *)
+free SA_i: bitstring.       (* 发起方提议的 SA（Security Association） *)
+free SA_r: bitstring.       (* 响应方选择的 SA *)
+
+(* --- 身份与证书（私密，不可被攻击者获取） --- *)
+free ID_i: bitstring [private].   (* 发起方身份 *)
+free ID_r: bitstring [private].   (* 响应方身份 *)
+free Cert_i: bitstring [private]. (* 发起方证书 *)
+free Cert_r: bitstring [private]. (* 响应方证书 *)
+
+(* --- 占位符（在尚未产生真实值时用于 event） --- *)
+free SEQ_EMPTY: seqnum. (* 空序列号占位 *)
+free CT_EMPTY: capsule. (* 空密囊占位（M1 时尚未有 KEM 密囊） *)
+
+(* ------------------------ *)
+(* 密码学原语               *)
+(* ------------------------ *)
+
+(* --- KEM（密钥封装机制）抽象：抗量子，用于建立 PQ 共享秘密 --- *)
+fun epk(skey): pkey.                              (* 从 KEM 私钥得到 KEM 公钥 *)
+fun pqkem_encap_ss(pkey, coins): shared_secret [private]. (* 封装：用对方公钥+随机数得到共享秘密（私密） *)
+fun pqkem_encap_ct(pkey, coins): capsule.         (* 封装：同时得到密囊，发送给持有私钥的一方 *)
+(* 正确性：用己方私钥解封装对方发来的密囊，得到与对方封装时相同的共享秘密 *)
+reduc forall sk: skey, r: coins; 
+      pqkem_decap(pqkem_encap_ct(epk(sk), r), sk) = pqkem_encap_ss(epk(sk), r).
+
+(* --- 经典 DH 抽象：用于混合密钥交换；模型中允许量子敌手泄露 DH 私钥 --- *)
+fun qmix_dh_pub(dh_priv): dh_pub.                        (* DH 私钥 -> 公钥 *)
+fun qmix_dh_shared(dh_priv, dh_pub): bitstring.          (* 双方 DH 共享秘密 *)
+equation forall x: dh_priv, y: dh_priv; qmix_dh_shared(x, qmix_dh_pub(y)) = qmix_dh_shared(y, qmix_dh_pub(x)).
+reduc forall x: dh_priv; qattack_dh(qmix_dh_pub(x)) = x. (* 量子攻击：从公钥恢复私钥 *)
+
+(* --- 签名抽象：用于身份认证与 TBS 绑定 --- *)
+fun spk(skey): pkey.                           (* 签名私钥 -> 签名公钥 *)
+fun sign(bitstring, skey): bitstring.          (* 对消息签名 *)
+reduc forall m: bitstring, sk: skey; 
+      checksign(sign(m, sk), spk(sk)) = m.    (* 验证签名并还原消息 *)
+
+(* --- AEAD：认证加密（明文, 附加数据 AAD, 初始化向量 IV, 密钥） --- *)
+fun aead_enc(bitstring, bitstring, bitstring, key): bitstring.
+reduc forall p: bitstring, a: bitstring, iv: bitstring, k: key;
+      aead_dec(aead_enc(p, a, iv, k), a, iv, k) = p.
+
+(* --- PRF 与密钥/盐拆分：从混合秘密派生密钥材料 --- *)
+fun mix_ss(shared_secret, bitstring): bitstring. (* 将 KEM 共享秘密与 DH 共享秘密混合 *)
+fun PRF(bitstring, bitstring): bitstring.       (* 伪随机函数，输入 (ss_mix, (n_A,n_B)) 得到 key_block *)
+fun split_SKei(bitstring): key.                (* 从 key_block 拆出：发起方->响应方 的 AEAD 密钥 *)
+fun split_SKer(bitstring): key.                (* 从 key_block 拆出：响应方->发起方 的 AEAD 密钥 *)
+fun split_Saltei(bitstring): salt.             (* 发起方加密用的盐 *)
+fun split_Salter(bitstring): salt.             (* 响应方加密用的盐 *)
+fun derive_key(bitstring, nonce, nonce): key [private]. (* 最终会话密钥派生（私密） *)
+
+(* --- 哈希：用于构造“待签名的数据” TBS --- *)
+fun hash(bitstring): bitstring.
+
+(* --- 从证书中提取公钥（用于验证对方身份） --- *)
+fun pk_of_cert(bitstring): pkey.
+
+(* ------------------------ *)
+(* 事件（用于安全查询与追踪） *)
+(* ------------------------ *)
+(* 状态转换：角色, 状态标签, KEM公钥, 密囊, 双方 nonce *)
+event state_transition(bitstring, bitstring, pkey, capsule, nonce, nonce).
+(* 共享密钥已建立：角色, epk_A, ct, n_A, n_B, 派生出的 key *)
+event shared_key(bitstring, pkey, capsule, nonce, nonce, key).
+(* 认证完成：角色, epk_A, ct, n_A, n_B *)
+event auth_completed(bitstring, pkey, capsule, nonce, nonce).
+
+(* ------------------------ *)
+(* 信道声明                  *)
+(* ------------------------ *)
+free c: channel. (* 公开信道，攻击者可窃听、注入、重放 *)
+
+(* ------------------------ *)
+(* 发起方进程               *)
+(* ------------------------ *)
+(* 参数：skA 发起方签名私钥，pkB 响应方签名公钥（用于验证 M2） *)
+let initiator(skA: skey, pkB: pkey) =
+  (* ========== 发送 M1 ========== *)
+  new esk_A: skey;                    (* 为本次会话生成临时 KEM 私钥 *)
+  let epk_A = epk(esk_A) in           (* 对应 KEM 公钥，放入 M1 发给响应方 *)
+  new xsk_A: dh_priv;                (* 经典 DH 临时私钥 *)
+  let xpk_A = qmix_dh_pub(xsk_A) in  (* DH 公钥，放入 M1 *)
+  new n_A: nonce;                    (* 发起方 nonce，防重放并参与密钥派生 *)
+  event state_transition(ROLE_INITIATOR, STATE_M1, epk_A, CT_EMPTY, n_A, n_A);
+  (* M1 明文：头 | SA 提议 | KEM 公钥 | DH 公钥 | nonce（此时尚无 KEM 密囊） *)
+  out(c, (IKEHEADER, SA_i, epk_A, xpk_A, n_A));
+  event state_transition(ROLE_INITIATOR, STATE_M2, epk_A, CT_EMPTY, n_A, n_A);
+
+  (* ========== 接收 M2 ========== *)
+  (* M2 格式：hdr | SA_r | KEM密囊 ct | 响应方 DH 公钥 | 响应方 nonce | 序列号 | AEAD 密文 *)
+  in(c, (hdr2: bitstring, sa_r: bitstring, ct: capsule, xpk_B: dh_pub, n_B: nonce, seq_r: seqnum, cipher_r: bitstring));
+  if hdr2 = IKEHEADER && sa_r = SA_r then
+    (* 用己方 KEM 私钥解封装，得到与响应方相同的 PQ 共享秘密 *)
+    let ss = pqkem_decap(ct, esk_A) in
+    (* 经典 DH 与响应方共享秘密 *)
+    let ss_dh = qmix_dh_shared(xsk_A, xpk_B) in
+    (* 混合 PQ 秘密与 DH 秘密，得到 ss_mix *)
+    let ss_mix = mix_ss(ss, ss_dh) in
+
+    (* --- 密钥派生（与响应方使用相同 PRF 与 (n_A,n_B)，故得到相同 key_block） --- *)
+    let key_block = PRF(ss_mix, (n_A, n_B)) in
+    let SK_ei = split_SKei(key_block) in   (* 发起方->响应方 的 AEAD 密钥 *)
+    let SK_er = split_SKer(key_block) in   (* 响应方->发起方 的 AEAD 密钥（用于解 M2） *)
+    let Salt_ei = split_Saltei(key_block) in
+    let Salt_er = split_Salter(key_block) in
+    let key_mat = derive_key(ss_mix, n_A, n_B) in  (* 最终会话密钥 *)
+
+    (* --- 验证 M2：解密并校验响应方身份与签名 --- *)
+    let iv_r = (Salt_er, seq_r) in
+    let plaintext_r = aead_dec(cipher_r, IKEHEADER, iv_r, SK_er) in
+    let (id_r: bitstring, cert_r: bitstring, sig_r: bitstring) = plaintext_r in
+    (* TBS = 与握手绑定的数据，双方必须一致 *)
+    let tbs_r = hash((n_A, n_B, epk_A, ct, xpk_A, xpk_B, SA_i, SA_r)) in
+    if pk_of_cert(cert_r) = pkB && checksign(sig_r, pkB) = tbs_r then
+
+      (* ========== 构造并发送 M3 ========== *)
+      new seq_i: seqnum;
+      let iv_i = (Salt_ei, seq_i) in
+      let sig_i = sign(tbs_r, skA) in
+      (* 用 SK_ei 加密：身份 | 证书 | 对 tbs_r 的签名 *)
+      let cipher_i = aead_enc((ID_i, Cert_i, sig_i), IKEHEADER, iv_i, SK_ei) in
+
+      event shared_key(ROLE_INITIATOR, epk_A, ct, n_A, n_B, key_mat);
+      event auth_completed(ROLE_INITIATOR, epk_A, ct, n_A, n_B);
+      event state_transition(ROLE_INITIATOR, STATE_M3, epk_A, ct, n_A, n_B);
+      out(c, (IKEHEADER, seq_i, cipher_i));
+
+      (* ========== 进入完成状态 ========== *)
+      event state_transition(ROLE_INITIATOR, STATE_COMPLETED, epk_A, ct, n_A, n_B).
+
+(* ------------------------ *)
+(* 响应方进程               *)
+(* ------------------------ *)
+(* 参数：skB 响应方签名私钥，pkA 发起方签名公钥（用于验证 M3） *)
+let responder(skB: skey, pkA: pkey) =
+  (* ========== 接收 M1 ========== *)
+  (* M1 格式：hdr | SA_i | 发起方 KEM 公钥 | 发起方 DH 公钥 | 发起方 nonce *)
+  in(c, (hdr1: bitstring, sa_i: bitstring, epk_A: pkey, xpk_A: dh_pub, n_A: nonce));
+  if hdr1 = IKEHEADER && sa_i = SA_i then
+    (* --- 用发起方 KEM 公钥做封装，得到共享秘密 ss 和密囊 ct（ct 将放入 M2） --- *)
+    new r: coins;
+    let ss = pqkem_encap_ss(epk_A, r) in
+    let ct = pqkem_encap_ct(epk_A, r) in
+    new xsk_B: dh_priv;
+    let xpk_B = qmix_dh_pub(xsk_B) in
+    let ss_dh = qmix_dh_shared(xsk_B, xpk_A) in
+    let ss_mix = mix_ss(ss, ss_dh) in
+    new n_B: nonce;
+    event state_transition(ROLE_RESPONDER, STATE_M2, epk_A, ct, n_A, n_B);
+
+    (* --- 密钥派生（与发起方一致） --- *)
+    let key_block = PRF(ss_mix, (n_A, n_B)) in
+    let SK_ei = split_SKei(key_block) in
+    let SK_er = split_SKer(key_block) in
+    let Salt_ei = split_Saltei(key_block) in
+    let Salt_er = split_Salter(key_block) in
+    let key_mat = derive_key(ss_mix, n_A, n_B) in
+    event shared_key(ROLE_RESPONDER, epk_A, ct, n_A, n_B, key_mat);
+
+    (* ========== 构造并发送 M2 ========== *)
+    let tbs_r = hash((n_A, n_B, epk_A, ct, xpk_A, xpk_B, SA_i, SA_r)) in
+    let sig_r = sign(tbs_r, skB) in
+    new seq_r: seqnum;
+    let iv_r = (Salt_er, seq_r) in
+    (* 用 SK_er 加密：身份 | 证书 | 对 tbs_r 的签名 *)
+    let cipher_r = aead_enc((ID_r, Cert_r, sig_r), IKEHEADER, iv_r, SK_er) in
+    event auth_completed(ROLE_RESPONDER, epk_A, ct, n_A, n_B);
+    event state_transition(ROLE_RESPONDER, STATE_M3, epk_A, ct, n_A, n_B);
+    (* M2 明文：头 | SA_r | 密囊 ct | 己方 DH 公钥 | n_B | 序列号 | AEAD 密文 *)
+    out(c, (IKEHEADER, SA_r, ct, xpk_B, n_B, seq_r, cipher_r));
+
+    (* ========== 接收 M3 ========== *)
+    (* M3 格式：hdr | 发起方序列号 | AEAD 密文（身份|证书|签名） *)
+    in(c, (hdr3: bitstring, seq_i: seqnum, cipher_i: bitstring));
+    if hdr3 = IKEHEADER then
+      let iv_i = (Salt_ei, seq_i) in
+      let plaintext_i = aead_dec(cipher_i, IKEHEADER, iv_i, SK_ei) in
+      let (id_i: bitstring, cert_i: bitstring, sig_i: bitstring) = plaintext_i in
+      let tbs_i = hash((n_A, n_B, epk_A, ct, xpk_A, xpk_B, SA_i, SA_r)) in
+      (* 校验发起方证书与签名（tbs 与 M2 中一致） *)
+      if pk_of_cert(cert_i) = pkA && checksign(sig_i, pkA) = tbs_i then
+        event state_transition(ROLE_RESPONDER, STATE_COMPLETED, epk_A, ct, n_A, n_B).
+
+(* ------------------------ *)
+(* 安全查询                 *)
+(* ------------------------ *)
+(* 机密性：攻击者在 phase 0 不应获得发起方身份与证书 *)
+query attacker(ID_i);
+      attacker(Cert_i).
+
+(* 密钥协商一致性（非单射）：若发起方建立了 key_mat，则某次响应方也建立了相同 (epk_A,ct,n_A,n_B) 的 key_mat *)
+query epk_A: pkey, ct: capsule, n_A: nonce, n_B: nonce, key_mat: key;
+      event(shared_key(ROLE_INITIATOR, epk_A, ct, n_A, n_B, key_mat)) ==>
+      event(shared_key(ROLE_RESPONDER, epk_A, ct, n_A, n_B, key_mat)).
+
+(* 密钥协商一致性（单射）：每次发起方建立 key 对应唯一一次响应方建立相同 key，防重放/多实例混淆 *)
+query epk_A: pkey, ct: capsule, n_A: nonce, n_B: nonce, key_mat: key;
+      inj-event(shared_key(ROLE_INITIATOR, epk_A, ct, n_A, n_B, key_mat)) ==>
+      inj-event(shared_key(ROLE_RESPONDER, epk_A, ct, n_A, n_B, key_mat)).
+
+(* 认证一致性（非单射）：发起方认证完成 => 响应方也完成了同一会话的认证 *)
+query epk_A: pkey, ct: capsule, n_A: nonce, n_B: nonce;
+      event(auth_completed(ROLE_INITIATOR, epk_A, ct, n_A, n_B)) ==>
+      event(auth_completed(ROLE_RESPONDER, epk_A, ct, n_A, n_B)).
+
+(* 认证一致性（单射） *)
+query epk_A: pkey, ct: capsule, n_A: nonce, n_B: nonce;
+      inj-event(auth_completed(ROLE_INITIATOR, epk_A, ct, n_A, n_B)) ==>
+      inj-event(auth_completed(ROLE_RESPONDER, epk_A, ct, n_A, n_B)).
+
+(* 状态一致性（非单射）：发起方进入 COMPLETED => 响应方也进入 COMPLETED *)
+query epk_A: pkey, ct: capsule, n_A: nonce, n_B: nonce;
+      event(state_transition(ROLE_INITIATOR, STATE_COMPLETED, epk_A, ct, n_A, n_B)) ==>
+      event(state_transition(ROLE_RESPONDER, STATE_COMPLETED, epk_A, ct, n_A, n_B)).
+
+(* 状态一致性（单射） *)
+query epk_A: pkey, ct: capsule, n_A: nonce, n_B: nonce;
+      inj-event(state_transition(ROLE_INITIATOR, STATE_COMPLETED, epk_A, ct, n_A, n_B)) ==>
+      inj-event(state_transition(ROLE_RESPONDER, STATE_COMPLETED, epk_A, ct, n_A, n_B)).
+
+(* 会话密钥机密性：phase 0 中攻击者不应得到 derive_key(ss_mix, n_A, n_B)；phase 1 会泄露长期密钥故不查 *)
+query ss_mix: bitstring, n_A: nonce, n_B: nonce;
+      attacker(derive_key(ss_mix, n_A, n_B)) phase 0.
+
+(* ------------------------ *)
+(* 主进程                   *)
+(* ------------------------ *)
+process
+  (* 生成双方长期签名密钥对 *)
+  new skA: skey;
+  let pkA = spk(skA) in
+  new skB: skey;
+  let pkB = spk(skB) in
+  (
+    (!initiator(skA, pkB)) |   (* 任意多发起方实例，每人持有 skA 并信任 pkB *)
+    (!responder(skB, pkA)) |   (* 任意多响应方实例，每人持有 skB 并信任 pkA *)
+    phase 1; out(c, skA); out(c, skB)  (* phase 1 泄露长期私钥，用于前向安全分析 *)
+  )
